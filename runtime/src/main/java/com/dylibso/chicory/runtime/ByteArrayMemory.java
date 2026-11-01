@@ -1,6 +1,7 @@
 package com.dylibso.chicory.runtime;
 
 import static com.dylibso.chicory.runtime.ConstantEvaluators.computeConstantValue;
+
 import static java.lang.Math.min;
 
 import com.dylibso.chicory.runtime.alloc.MemAllocStrategy;
@@ -10,6 +11,7 @@ import com.dylibso.chicory.wasm.types.ActiveDataSegment;
 import com.dylibso.chicory.wasm.types.DataSegment;
 import com.dylibso.chicory.wasm.types.MemoryLimits;
 import com.dylibso.chicory.wasm.types.PassiveDataSegment;
+
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.lang.invoke.VarHandle.AccessMode;
@@ -320,7 +322,7 @@ public final class ByteArrayMemory implements Memory {
 
     private static void checkBounds(
             int addr, int size, int limit, Function<String, ChicoryException> exceptionFactory) {
-        if (addr < 0 || size < 0 || addr > limit || (size > 0 && ((addr + size) > limit))) {
+        if (addr < 0 || size < 0 || addr > limit || size > limit - addr) {
             var errorMsg =
                     "out of bounds memory access: attempted to access address: "
                             + addr

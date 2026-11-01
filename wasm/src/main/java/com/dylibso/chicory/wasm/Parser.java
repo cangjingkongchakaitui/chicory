@@ -10,6 +10,7 @@ import static com.dylibso.chicory.wasm.Encoding.readVarSInt64;
 import static com.dylibso.chicory.wasm.Encoding.readVarUInt32;
 import static com.dylibso.chicory.wasm.WasmLimits.MAX_FUNCTION_LOCALS;
 import static com.dylibso.chicory.wasm.types.Instruction.EMPTY_OPERANDS;
+
 import static java.util.Objects.requireNonNull;
 
 import com.dylibso.chicory.wasm.io.InputStreams;
@@ -68,6 +69,7 @@ import com.dylibso.chicory.wasm.types.TypeSection;
 import com.dylibso.chicory.wasm.types.UnknownCustomSection;
 import com.dylibso.chicory.wasm.types.ValType;
 import com.dylibso.chicory.wasm.types.Value;
+
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
@@ -106,6 +108,7 @@ public final class Parser {
     private final Map<String, Function<byte[], CustomSection>> customParsers;
     private final BitSet includeSections;
     private final boolean validate;
+    private Runnable interruptionCheck = () -> {};
 
     private TypeSection typeSection;
 
@@ -195,6 +198,7 @@ public final class Parser {
         private Map<String, Function<byte[], CustomSection>> customParsers;
         private BitSet includeSections;
         private boolean validate = true;
+        private Runnable interruptionCheck = () -> {};
 
         private Builder() {}
 
@@ -220,11 +224,18 @@ public final class Parser {
             return this;
         }
 
+        public Builder withInterruptionCheck(Runnable check) {
+            this.interruptionCheck = requireNonNull(check);
+            return this;
+        }
+
         public Parser build() {
             if (customParsers == null) {
                 customParsers = DEFAULT_CUSTOM_PARSERS;
             }
-            return new Parser(includeSections, customParsers, validate);
+            Parser parser = new Parser(includeSections, customParsers, validate);
+            parser.interruptionCheck = interruptionCheck;
+            return parser;
         }
     }
 
@@ -256,6 +267,8 @@ public final class Parser {
     public WasmModule parse(Supplier<InputStream> inputStreamSupplier) {
         WasmModule.Builder moduleBuilder = WasmModule.builder();
         moduleBuilder.withValidation(validate);
+        moduleBuilder.withInterruptionCheck(interruptionCheck);
+        interruptionCheck.run();
         MessageDigest messageDigest = null;
         try (InputStream is = inputStreamSupplier.get()) {
             InputStream maybeDigestedInputStream = is;
@@ -312,10 +325,8 @@ public final class Parser {
                             + Arrays.toString(VERSION_BYTES));
         }
 
-        // check if the custom section has malformed names only the first time that is parsed
-        var firstTime = true;
-
         while (buffer.hasRemaining()) {
+            interruptionCheck.run();
             var sectionId = readByte(buffer);
             var sectionSize = readVarUInt32(buffer);
 
@@ -343,9 +354,7 @@ public final class Parser {
                 switch (sectionId) {
                     case SectionId.CUSTOM:
                         {
-                            var customSection =
-                                    parseCustomSection(sectionByteBuffer, sectionSize, firstTime);
-                            firstTime = false;
+                            var customSection = parseCustomSection(sectionByteBuffer, sectionSize);
                             listener.onSection(customSection);
                             break;
                         }
@@ -487,10 +496,9 @@ public final class Parser {
         return (this.includeSections == null) || (this.includeSections.get(sectionId));
     }
 
-    private CustomSection parseCustomSection(
-            ByteBuffer buffer, long sectionSize, boolean checkMalformed) {
+    private CustomSection parseCustomSection(ByteBuffer buffer, long sectionSize) {
         var sectionPos = buffer.position();
-        var name = readName(buffer, checkMalformed);
+        var name = readName(buffer);
         var size = (sectionSize - (buffer.position() - sectionPos));
         if (size < 0) {
             throw new MalformedException("unexpected end");
@@ -686,9 +694,6 @@ public final class Parser {
             switch (descType) {
                 case FUNCTION:
                     {
-                        if (moduleName.isEmpty() && importName.isEmpty()) {
-                            throw new MalformedException("malformed import kind");
-                        }
                         importSection.addImport(
                                 new FunctionImport(
                                         moduleName, importName, (int) readVarUInt32(buffer)));
@@ -859,7 +864,7 @@ public final class Parser {
 
         // Parse individual functions in the function section
         for (int i = 0; i < exportCount; i++) {
-            var name = readName(buffer, false);
+            var name = readName(buffer);
             var exportType = ExternalType.byId((int) readVarUInt32(buffer));
             var index = (int) readVarUInt32(buffer);
             exportSection.addExport(new Export(name, index, exportType));
@@ -982,8 +987,7 @@ public final class Parser {
         return new ActiveElement(type, inits, tableIdx, offset);
     }
 
-    private static List<ValType> parseCodeSectionLocalTypes(
-            ByteBuffer buffer, TypeSection typeSection) {
+    private List<ValType> parseCodeSectionLocalTypes(ByteBuffer buffer, TypeSection typeSection) {
         var distinctTypesCount = readVarUInt32(buffer);
         var locals = new ArrayList<ValType>();
 
@@ -994,6 +998,7 @@ public final class Parser {
             }
             var type = readValueType(buffer, typeSection);
             for (int j = 0; j < numberOfLocals; j++) {
+                interruptionCheck.run();
                 locals.add(type);
             }
         }
@@ -1001,7 +1006,7 @@ public final class Parser {
         return locals;
     }
 
-    private static CodeSection parseCodeSection(ByteBuffer buffer, TypeSection typeSection) {
+    private CodeSection parseCodeSection(ByteBuffer buffer, TypeSection typeSection) {
         var funcBodyCount = readVarUInt32(buffer);
 
         var root = new ControlTree();
@@ -1018,6 +1023,7 @@ public final class Parser {
             ControlTree currentControlFlow = null;
 
             do {
+                interruptionCheck.run();
                 var baseInstruction = parseInstruction(buffer);
                 var instruction = AnnotatedInstruction.builder().from(baseInstruction);
                 lastInstruction = buffer.position() >= funcEndPoint;

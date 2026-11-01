@@ -45,4 +45,11 @@ public class MStack {
     public int size() {
         return count;
     }
+
+    void truncate(int size) {
+        if (size < 0 || size > count) {
+            throw new IllegalArgumentException("Invalid operand stack size");
+        }
+        count = size;
+    }
 }

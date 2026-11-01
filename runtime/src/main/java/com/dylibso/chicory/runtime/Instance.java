@@ -7,6 +7,7 @@ import static com.dylibso.chicory.wasm.types.ExternalType.GLOBAL;
 import static com.dylibso.chicory.wasm.types.ExternalType.MEMORY;
 import static com.dylibso.chicory.wasm.types.ExternalType.TABLE;
 import static com.dylibso.chicory.wasm.types.ExternalType.TAG;
+
 import static java.util.Objects.requireNonNullElse;
 import static java.util.Objects.requireNonNullElseGet;
 
@@ -43,6 +44,7 @@ import com.dylibso.chicory.wasm.types.TagType;
 import com.dylibso.chicory.wasm.types.TypeSection;
 import com.dylibso.chicory.wasm.types.ValType;
 import com.dylibso.chicory.wasm.types.Value;
+
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -127,6 +129,13 @@ public class Instance {
             } else {
                 this.tables[i] = new TableInstance(tables[i], initValue);
             }
+            if (initValue != Value.REF_NULL_VALUE
+                    && tables[i].elementType().equals(ValType.FuncRef)) {
+                Instance owner = computeConstantInstance(this, tables[i].initialize());
+                for (int slot = 0; slot < this.tables[i].size(); slot++) {
+                    this.tables[i].setRef(slot, initValue, owner);
+                }
+            }
         }
 
         if (initialize) {
@@ -155,7 +164,9 @@ public class Instance {
                                 g.valueType(),
                                 g.mutabilityType());
             }
-            globals[i].setInstance(this);
+            if (g.valueType().isReference() && !g.valueType().equals(ValType.ExternRef)) {
+                globals[i].setInstance(this);
+            }
         }
 
         for (var el : elements) {
@@ -201,6 +212,12 @@ public class Instance {
                 }
             }
             throw new InvalidException("unknown memory");
+        }
+
+        for (int i = 0; i < dataSegments.length; i++) {
+            if (dataSegments[i] instanceof ActiveDataSegment) {
+                dropDataSegment(i);
+            }
         }
 
         if (this.module.startSection().isPresent()) {
@@ -329,6 +346,24 @@ public class Instance {
             return imports.memory(index).memory();
         }
         return memories[index - imports.memoryCount()];
+    }
+
+    public FunctionReference functionReference(int index) {
+        Instance owner = this;
+        for (; ; ) {
+            if (index < 0 || index >= owner.functionCount()) {
+                throw new InvalidException("unknown function " + index);
+            }
+            if (index >= owner.imports.functionCount()) {
+                return new FunctionReference(owner, index);
+            }
+            ImportFunction function = owner.imports.function(index);
+            if (function.sourceFunctionIndex() < 0) {
+                return new FunctionReference(owner, index);
+            }
+            index = function.sourceFunctionIndex();
+            owner = function.sourceInstance();
+        }
     }
 
     public byte[] dataSegmentData(int idx) {
@@ -504,6 +539,7 @@ public class Instance {
         private GlobalFactory globalFactory;
         private ExecutionListener listener;
         private ImportValues importValues;
+        private List<ImportValue> indexedImports;
         private Function<Instance, Machine> machineFactory;
 
         private Builder(WasmModule module) {
@@ -548,7 +584,13 @@ public class Instance {
             return this;
         }
 
+        public Builder withImportValuesByIndex(List<ImportValue> imports) {
+            this.indexedImports = List.copyOf(imports);
+            return this;
+        }
+
         public Builder withImportValues(ImportValues importValues) {
+            this.indexedImports = null;
             this.importValues = importValues;
             return this;
         }
@@ -571,6 +613,20 @@ public class Instance {
             // Use cross-module canonical type matching when source instance is available
             if (f.sourceInstance() != null) {
                 Instance src = f.sourceInstance();
+                if (f.sourceFunctionIndex() >= 0) {
+                    if (!crossModuleTypeSubtype(
+                            src.module().typeSection(),
+                            src.functionType(f.sourceFunctionIndex()),
+                            module.typeSection(),
+                            imprt.typeIndex())) {
+                        throw new UnlinkableException(
+                                "incompatible import type for host function "
+                                        + f.module()
+                                        + "."
+                                        + f.name());
+                    }
+                    return;
+                }
                 ExportSection srcExports = src.module().exportSection();
                 for (int i = 0; i < srcExports.exportCount(); i++) {
                     Export e = srcExports.getExport(i);
@@ -729,10 +785,7 @@ public class Instance {
             var hostMemCurrentPages = m.memory().pages();
             var hostMemMaxPages = m.memory().maximumPages();
             var importInitialPages = i.limits().initialPages();
-            var importMaxPages =
-                    (i.limits().maximumPages() == MemoryLimits.MAX_PAGES)
-                            ? Memory.RUNTIME_MAX_PAGES
-                            : i.limits().maximumPages();
+            var importMaxPages = i.limits().maximumPages();
 
             // HostMem bounds [x,y] must be within the import bounds [a, b]; i.e., a <= x, y >= b.
             // In other words, the bounds are not valid when:
@@ -800,6 +853,37 @@ public class Instance {
                     validateNegativeImportType(moduleName, name, importValues.tables());
                     break;
             }
+        }
+
+        private ImportValues mapIndexedImports(Import[] imports, List<ImportValue> values) {
+            if (imports.length != values.size()) {
+                throw new UnlinkableException("import count mismatch");
+            }
+            ImportValues.Builder result = ImportValues.builder();
+            for (int index = 0; index < imports.length; index++) {
+                ImportValue value = values.get(index);
+                ImportValues.Builder single = ImportValues.builder();
+                if (value instanceof ImportFunction) {
+                    single.addFunction((ImportFunction) value);
+                } else if (value instanceof ImportGlobal) {
+                    single.addGlobal((ImportGlobal) value);
+                } else if (value instanceof ImportMemory) {
+                    single.addMemory((ImportMemory) value);
+                } else if (value instanceof ImportTable) {
+                    single.addTable((ImportTable) value);
+                } else if (value instanceof ImportTag) {
+                    single.addTag((ImportTag) value);
+                } else {
+                    throw new UnlinkableException("unsupported import value");
+                }
+                ImportValues mapped = mapHostImports(new Import[] {imports[index]}, single.build());
+                result.addFunction(mapped.functions());
+                result.addGlobal(mapped.globals());
+                result.addMemory(mapped.memories());
+                result.addTable(mapped.tables());
+                result.addTag(mapped.tags());
+            }
+            return result.build();
         }
 
         private ImportValues mapHostImports(Import[] imports, ImportValues importValues) {
@@ -979,8 +1063,11 @@ public class Instance {
             }
 
             var mappedHostImports =
-                    mapHostImports(
-                            imports, requireNonNullElseGet(importValues, ImportValues::empty));
+                    indexedImports != null
+                            ? mapIndexedImports(imports, indexedImports)
+                            : mapHostImports(
+                                    imports,
+                                    requireNonNullElseGet(importValues, ImportValues::empty));
 
             for (int i = 0; i < module.functionSection().functionCount(); i++) {
                 functionTypes[funcIdx++] = module.functionSection().getFunctionType(i);

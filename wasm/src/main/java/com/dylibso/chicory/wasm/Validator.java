@@ -34,6 +34,7 @@ import com.dylibso.chicory.wasm.types.TagType;
 import com.dylibso.chicory.wasm.types.TypeSection;
 import com.dylibso.chicory.wasm.types.ValType;
 import com.dylibso.chicory.wasm.types.Value;
+
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -107,7 +108,14 @@ final class Validator {
     private final int memoryImports;
     private final Set<Integer> declaredFunctions;
 
+    private final Runnable interruptionCheck;
+
     Validator(WasmModule module) {
+        this(module, () -> {});
+    }
+
+    Validator(WasmModule module, Runnable interruptionCheck) {
+        this.interruptionCheck = interruptionCheck;
         this.module = requireNonNull(module);
 
         this.locals = new ArrayList<>();
@@ -964,6 +972,7 @@ final class Validator {
         pushCtrl(null, new ArrayList<>(), functionType.returns());
 
         for (var i = 0; i < body.instructions().size(); i++) {
+            if ((i & 1023) == 0) interruptionCheck.run();
             var op = body.instructions().get(i);
 
             // control flow instructions handling

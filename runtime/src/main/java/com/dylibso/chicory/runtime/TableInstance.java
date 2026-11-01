@@ -7,6 +7,7 @@ import com.dylibso.chicory.wasm.UninstantiableException;
 import com.dylibso.chicory.wasm.types.Table;
 import com.dylibso.chicory.wasm.types.TableLimits;
 import com.dylibso.chicory.wasm.types.ValType;
+
 import java.util.Arrays;
 
 public class TableInstance {
@@ -16,8 +17,27 @@ public class TableInstance {
     private int[] refs;
 
     public TableInstance(Table table, int initialValue) {
-        this.table = table;
+        this(table, initialValue, null);
+    }
+
+    public TableInstance(Table table, int initialValue, Instance instance) {
+        if (initialValue == REF_NULL_VALUE || table.elementType().equals(ValType.ExternRef)) {
+            instance = null;
+        } else if (table.elementType().equals(ValType.FuncRef) && instance != null) {
+            FunctionReference reference = instance.functionReference(initialValue);
+            initialValue = reference.index();
+            instance = reference.instance();
+        }
+        this.table =
+                new Table(
+                        table.elementType(),
+                        new TableLimits(
+                                table.limits().min(),
+                                table.limits().max(),
+                                table.limits().shared()),
+                        table.initialize());
         this.instances = new Instance[(int) table.limits().min()];
+        Arrays.fill(instances, instance);
         refs = new int[(int) table.limits().min()];
         Arrays.fill(refs, initialValue);
     }
@@ -37,8 +57,15 @@ public class TableInstance {
     public int grow(int size, int value, Instance instance) {
         var oldSize = refs.length;
         var targetSize = oldSize + size;
-        if (size < 0 || targetSize > limits().max()) {
+        if (size < 0 || size > limits().max() - oldSize || size > Integer.MAX_VALUE - oldSize) {
             return -1;
+        }
+        if (value == REF_NULL_VALUE || elementType().equals(ValType.ExternRef)) {
+            instance = null;
+        } else if (elementType().equals(ValType.FuncRef) && instance != null) {
+            FunctionReference reference = instance.functionReference(value);
+            value = reference.index();
+            instance = reference.instance();
         }
         var newRefs = Arrays.copyOf(refs, targetSize);
         Arrays.fill(newRefs, oldSize, targetSize, value);
@@ -69,6 +96,13 @@ public class TableInstance {
         if (index < 0 || index >= this.refs.length || index >= this.instances.length) {
             throw new UninstantiableException("out of bounds table access");
         }
+        if (value == REF_NULL_VALUE || elementType().equals(ValType.ExternRef)) {
+            instance = null;
+        } else if (elementType().equals(ValType.FuncRef) && instance != null) {
+            FunctionReference reference = instance.functionReference(value);
+            value = reference.index();
+            instance = reference.instance();
+        }
         this.refs[index] = value;
         this.instances[index] = instance;
     }
@@ -80,6 +114,7 @@ public class TableInstance {
     public void reset() {
         for (int i = 0; i < refs.length; i++) {
             this.refs[i] = REF_NULL_VALUE;
+            this.instances[i] = null;
         }
     }
 }

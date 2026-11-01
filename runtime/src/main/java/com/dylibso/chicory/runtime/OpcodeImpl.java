@@ -8,7 +8,6 @@ import com.dylibso.chicory.wasm.types.OpCode;
 import com.dylibso.chicory.wasm.types.PassiveElement;
 import com.dylibso.chicory.wasm.types.ValType;
 import com.dylibso.chicory.wasm.types.Value;
-import java.lang.reflect.InvocationTargetException;
 
 /**
  * Note: Some opcodes are easy or trivial to implement as compiler intrinsics (local.get, i32.add, etc).
@@ -801,7 +800,7 @@ public final class OpcodeImpl {
         int end = offset + size;
         var table = instance.table(tableIndex);
 
-        if (size < 0 || end > table.size()) {
+        if (offset < 0 || size < 0 || offset > table.size() || size > table.size() - offset) {
             throw new WasmRuntimeException("out of bounds table access");
         }
 
@@ -815,18 +814,24 @@ public final class OpcodeImpl {
         var src = instance.table(srcTableIndex);
         var dest = instance.table(dstTableIndex);
 
-        if (size < 0 || (s < 0 || (size + s) > src.size()) || (d < 0 || (size + d) > dest.size())) {
+        if (size < 0
+                || s < 0
+                || s > src.size()
+                || size > src.size() - s
+                || d < 0
+                || d > dest.size()
+                || size > dest.size() - d) {
             throw new WasmRuntimeException("out of bounds table access");
         }
 
         for (int i = size - 1; i >= 0; i--) {
             if (d <= s) {
-                var val = src.ref(s++);
-                var inst = src.instance(d);
+                var val = src.ref(s);
+                var inst = src.instance(s++);
                 dest.setRef(d++, (int) val, inst);
             } else {
                 var val = src.ref(s + i);
-                var inst = src.instance(d + i);
+                var inst = src.instance(s + i);
                 dest.setRef(d + i, (int) val, inst);
             }
         }
@@ -845,8 +850,12 @@ public final class OpcodeImpl {
                 (size < 0
                         || elementidx > elementCount
                         || (size > 0 && !(currentElement instanceof PassiveElement))
-                        || elemidx + size > currentElementCount
-                        || end > table.size());
+                        || elemidx < 0
+                        || elemidx > currentElementCount
+                        || size > currentElementCount - elemidx
+                        || offset < 0
+                        || offset > table.size()
+                        || size > table.size() - offset);
 
         if (isOutOfBounds) {
             throw new WasmRuntimeException("out of bounds table access");
@@ -903,44 +912,8 @@ public final class OpcodeImpl {
         return tableValue;
     }
 
-    private static final Runnable ATOMIC_FENCE_IMPL;
-
-    static {
-        Runnable impl;
-        try {
-            // to take into account older Android API level:
-            // https://developer.android.com/reference/java/lang/invoke/VarHandle#fullFence()
-            java.lang.invoke.VarHandle.fullFence();
-            impl = java.lang.invoke.VarHandle::fullFence;
-        } catch (NoSuchMethodError e) {
-            try {
-                Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
-                var theUnsafeField = unsafeClass.getDeclaredField("theUnsafe");
-                theUnsafeField.setAccessible(true);
-                var theUnsafe = theUnsafeField.get(null);
-                var fullFence = unsafeClass.getMethod("fullFence");
-
-                impl =
-                        () -> {
-                            try {
-                                fullFence.invoke(theUnsafe);
-                            } catch (IllegalAccessException | InvocationTargetException ex) {
-                                throw new RuntimeException(
-                                        "ATOMIC_FENCE implementation: Failed to invoke"
-                                                + " sun.misc.Unsafe",
-                                        ex);
-                            }
-                        };
-            } catch (Throwable ex) {
-                throw new RuntimeException(
-                        "ATOMIC_FENCE implementation: Failed to lookup sun.misc.Unsafe", ex);
-            }
-        }
-        ATOMIC_FENCE_IMPL = impl;
-    }
-
     @OpCodeIdentifier(OpCode.ATOMIC_FENCE)
     public static void ATOMIC_FENCE() {
-        ATOMIC_FENCE_IMPL.run();
+        MemoryFence.full();
     }
 }

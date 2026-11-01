@@ -2,9 +2,11 @@ package com.dylibso.chicory.wasm;
 
 import static com.dylibso.chicory.wasm.Parser.MAGIC_BYTES;
 import static com.dylibso.chicory.wasm.Parser.VERSION_BYTES;
+
 import static java.lang.Integer.toUnsignedLong;
 
 import com.dylibso.chicory.wasm.types.RawSection;
+
 import java.io.ByteArrayOutputStream;
 
 public final class WasmWriter {
@@ -12,8 +14,8 @@ public final class WasmWriter {
     private final ByteArrayOutputStream out = new ByteArrayOutputStream();
 
     public WasmWriter() {
-        out.writeBytes(MAGIC_BYTES);
-        out.writeBytes(VERSION_BYTES);
+        out.write(MAGIC_BYTES, 0, MAGIC_BYTES.length);
+        out.write(VERSION_BYTES, 0, VERSION_BYTES.length);
     }
 
     public void writeSection(RawSection section) {
@@ -23,7 +25,7 @@ public final class WasmWriter {
     public void writeSection(int sectionId, byte[] contents) {
         out.write(sectionId);
         writeVarUInt32(out, contents.length);
-        out.writeBytes(contents);
+        out.write(contents, 0, contents.length);
     }
 
     public byte[] bytes() {

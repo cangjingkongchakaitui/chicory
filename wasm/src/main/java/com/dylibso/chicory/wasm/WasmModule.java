@@ -17,6 +17,7 @@ import com.dylibso.chicory.wasm.types.StartSection;
 import com.dylibso.chicory.wasm.types.TableSection;
 import com.dylibso.chicory.wasm.types.TagSection;
 import com.dylibso.chicory.wasm.types.TypeSection;
+
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -135,7 +136,8 @@ public final class WasmModule {
     }
 
     public NameCustomSection nameSection() {
-        return (NameCustomSection) customSections.get("name");
+        var section = customSections.get("name");
+        return section instanceof NameCustomSection ? (NameCustomSection) section : null;
     }
 
     public ElementSection elementSection() {
@@ -171,9 +173,15 @@ public final class WasmModule {
         private final Map<String, CustomSection> customSections = new HashMap<>();
         private final List<Integer> ignoredSections = new ArrayList<>();
         private boolean validate = true;
+        private Runnable interruptionCheck = () -> {};
         private String digest;
 
         private Builder() {}
+
+        public Builder withInterruptionCheck(Runnable check) {
+            this.interruptionCheck = requireNonNull(check);
+            return this;
+        }
 
         public Builder setTypeSection(TypeSection ts) {
             this.typeSection = requireNonNull(ts);
@@ -282,7 +290,7 @@ public final class WasmModule {
                             ignoredSections,
                             digest);
 
-            var validator = new Validator(module);
+            var validator = new Validator(module, interruptionCheck);
             validator.validateModule();
             if (validate) {
                 validator.validateTypes();

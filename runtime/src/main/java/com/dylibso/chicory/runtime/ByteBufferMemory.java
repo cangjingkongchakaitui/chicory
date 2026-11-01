@@ -1,6 +1,7 @@
 package com.dylibso.chicory.runtime;
 
 import static com.dylibso.chicory.runtime.ConstantEvaluators.computeConstantValue;
+
 import static java.lang.Math.min;
 
 import com.dylibso.chicory.runtime.alloc.MemAllocStrategy;
@@ -10,7 +11,7 @@ import com.dylibso.chicory.wasm.types.ActiveDataSegment;
 import com.dylibso.chicory.wasm.types.DataSegment;
 import com.dylibso.chicory.wasm.types.MemoryLimits;
 import com.dylibso.chicory.wasm.types.PassiveDataSegment;
-import java.lang.reflect.InvocationTargetException;
+
 import java.nio.BufferOverflowException;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
@@ -30,7 +31,7 @@ import java.util.function.Function;
 public final class ByteBufferMemory implements Memory {
     // Package private for usage as default impl. in Memory. Can become private in next major
     // release.
-    static final Runnable ATOMIC_FENCE_IMPL = getAtomicFenceImpl();
+    static final Runnable ATOMIC_FENCE_IMPL = MemoryFence::full;
 
     // Page addressing constants
     private static final int PAGE_SHIFT = 16; // PAGE_SIZE = 65536 = 2^16
@@ -291,7 +292,7 @@ public final class ByteBufferMemory implements Memory {
 
     private static void checkBounds(
             int addr, int size, int limit, Function<String, ChicoryException> exceptionFactory) {
-        if (addr < 0 || size < 0 || addr > limit || (size > 0 && ((addr + size) > limit))) {
+        if (addr < 0 || size < 0 || addr > limit || size > limit - addr) {
             var errorMsg =
                     "out of bounds memory access: attempted to access address: "
                             + addr
@@ -671,36 +672,5 @@ public final class ByteBufferMemory implements Memory {
     @Override
     public void drop(int segment) {
         dataSegments[segment] = PassiveDataSegment.EMPTY;
-    }
-
-    private static Runnable getAtomicFenceImpl() {
-        try {
-            // to take into account older Android API level:
-            // https://developer.android.com/reference/java/lang/invoke/VarHandle#fullFence()
-            java.lang.invoke.VarHandle.fullFence();
-            return java.lang.invoke.VarHandle::fullFence;
-        } catch (NoSuchMethodError e) {
-            try {
-                Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
-                var theUnsafeField = unsafeClass.getDeclaredField("theUnsafe");
-                theUnsafeField.setAccessible(true);
-                var theUnsafe = theUnsafeField.get(null);
-                var fullFence = unsafeClass.getMethod("fullFence");
-
-                return () -> {
-                    try {
-                        fullFence.invoke(theUnsafe);
-                    } catch (IllegalAccessException | InvocationTargetException ex) {
-                        throw new RuntimeException(
-                                "ATOMIC_FENCE implementation: Failed to invoke"
-                                        + " sun.misc.Unsafe",
-                                ex);
-                    }
-                };
-            } catch (Throwable ex) {
-                throw new RuntimeException(
-                        "ATOMIC_FENCE implementation: Failed to lookup sun.misc.Unsafe", ex);
-            }
-        }
     }
 }

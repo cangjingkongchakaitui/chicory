@@ -2,6 +2,7 @@ package com.dylibso.chicory.runtime;
 
 import static com.dylibso.chicory.wasm.types.ValType.sizeOf;
 import static com.dylibso.chicory.wasm.types.Value.REF_NULL_VALUE;
+
 import static java.util.Objects.requireNonNullElse;
 
 import com.dylibso.chicory.wasm.ChicoryException;
@@ -14,6 +15,7 @@ import com.dylibso.chicory.wasm.types.OpCode;
 import com.dylibso.chicory.wasm.types.TypeSection;
 import com.dylibso.chicory.wasm.types.ValType;
 import com.dylibso.chicory.wasm.types.Value;
+
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.List;
@@ -62,7 +64,16 @@ public class InterpreterMachine implements Machine {
 
     @Override
     public long[] call(int funcId, long[] args) throws ChicoryException {
-        return call(stack, instance, callStack, funcId, args, null, true);
+        int height = stack.size();
+        int frames = callStack.size();
+        try {
+            return call(stack, instance, callStack, funcId, args, null, true);
+        } finally {
+            while (callStack.size() > frames) {
+                callStack.pop();
+            }
+            stack.truncate(height);
+        }
     }
 
     protected long[] call(
@@ -1873,7 +1884,8 @@ public class InterpreterMachine implements Machine {
         var size = (int) stack.pop();
         var offset = (int) stack.pop();
         var destination = (int) stack.pop();
-        instance.memory(memidx).initPassiveSegment(segmentId, destination, offset, size);
+        instance.memory(memidx)
+                .write(destination, instance.dataSegmentData(segmentId), offset, size);
     }
 
     private static void I64_TRUNC_F32_S(MStack stack) {
@@ -2835,11 +2847,15 @@ public class InterpreterMachine implements Machine {
 
         int funcId = table.requiredRef(funcTableIdx);
         var refInstance = requireNonNullElse(table.instance(funcTableIdx), instance);
-        var type = refInstance.type(typeId);
+        var type = instance.type(typeId);
 
         // Verify type match using nominal type indices
         var actualTypeIdx = refInstance.functionType(funcId);
-        verifyIndirectCallByTypeIdx(actualTypeIdx, typeId, refInstance.module().typeSection());
+        if (refInstance == instance) {
+            verifyIndirectCallByTypeIdx(actualTypeIdx, typeId, instance.module().typeSection());
+        } else if (!crossModuleFunctionSubtype(refInstance, actualTypeIdx, instance, typeId)) {
+            throw new ChicoryException("indirect call type mismatch");
+        }
 
         // given a list of param types, let's pop those params off the stack
         // and pass as args to the function call
@@ -3121,6 +3137,21 @@ public class InterpreterMachine implements Machine {
         if (!functionTypeMatch(actual, expected, ts)) {
             throw new ChicoryException("indirect call type mismatch");
         }
+    }
+
+    private static boolean crossModuleFunctionSubtype(
+            Instance actual, int actualType, Instance expected, int expectedType) {
+        TypeSection actualTypes = actual.module().typeSection();
+        TypeSection expectedTypes = expected.module().typeSection();
+        for (int index = actualType; index >= 0; ) {
+            if (TypeSection.crossModuleCanonicallyEquivalent(
+                    actualTypes, index, expectedTypes, expectedType)) {
+                return true;
+            }
+            int[] parents = actualTypes.getSubType(index).typeIdx();
+            index = parents.length == 0 ? -1 : parents[0];
+        }
+        return false;
     }
 
     protected static void verifyIndirectCallByTypeIdx(

@@ -30,3 +30,6 @@ scripts/jmh-tmp
 /zig-install
 /zig-source
 /zig-testsuite
+
+/android-runtime/.gradle/
+/android-runtime/build/

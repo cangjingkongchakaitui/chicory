@@ -3,6 +3,7 @@ package com.dylibso.chicory.runtime;
 import com.dylibso.chicory.wasm.types.FunctionType;
 import com.dylibso.chicory.wasm.types.ValType;
 import com.dylibso.chicory.wasm.types.ValueType;
+
 import java.util.ArrayList;
 import java.util.List;
 
@@ -14,6 +15,7 @@ public class ImportFunction implements ImportValue {
     private final WasmFunctionHandle handle;
     // Optional: source instance for cross-module canonical type matching
     private final Instance sourceInstance;
+    private final int sourceFunctionIndex;
 
     @Deprecated(since = "1.3.0")
     protected static List<ValType> convert(List objs) {
@@ -43,6 +45,20 @@ public class ImportFunction implements ImportValue {
             FunctionType type,
             WasmFunctionHandle handle,
             Instance sourceInstance) {
+        this(module, name, type, handle, sourceInstance, -1);
+    }
+
+    public ImportFunction(
+            String module,
+            String name,
+            FunctionType type,
+            WasmFunctionHandle handle,
+            Instance sourceInstance,
+            int sourceFunctionIndex) {
+        if (sourceFunctionIndex >= 0 && sourceInstance == null) {
+            throw new IllegalArgumentException("Function reference requires a source instance");
+        }
+        this.sourceFunctionIndex = sourceFunctionIndex;
         this.module = module;
         this.name = name;
         this.paramTypes = type.params();
@@ -64,6 +80,7 @@ public class ImportFunction implements ImportValue {
         this.returnTypes = convert(returnTypes);
         this.handle = handle;
         this.sourceInstance = null;
+        this.sourceFunctionIndex = -1;
     }
 
     public WasmFunctionHandle handle() {
@@ -97,6 +114,10 @@ public class ImportFunction implements ImportValue {
         return FunctionType.of(paramTypes, returnTypes);
     }
 
+    public int sourceFunctionIndex() {
+        return sourceFunctionIndex;
+    }
+
     public Instance sourceInstance() {
         return sourceInstance;
     }
@@ -114,7 +135,19 @@ public class ImportFunction implements ImportValue {
             String moduleName, String fieldName, Instance instance, String exportName) {
         ExportFunction f = instance.export(exportName);
         FunctionType ftype = instance.exportType(exportName);
-        return new ImportFunction(
-                moduleName, fieldName, ftype, (inst, args) -> f.apply(args), instance);
+        var exports = instance.module().exportSection();
+        for (int index = 0; index < exports.exportCount(); index++) {
+            var export = exports.getExport(index);
+            if (export.name().equals(exportName)) {
+                return new ImportFunction(
+                        moduleName,
+                        fieldName,
+                        ftype,
+                        (inst, args) -> f.apply(args),
+                        instance,
+                        export.index());
+            }
+        }
+        throw new IllegalArgumentException("Unknown function export: " + exportName);
     }
 }
