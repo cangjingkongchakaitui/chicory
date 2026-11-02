@@ -34,7 +34,12 @@ tasks.named('jar', Jar) {
         sourceDigest.update(source.getText('UTF-8').replace('\r\n', '\n').getBytes('UTF-8'))
     }
     manifest.attributes('Chicory-Source-SHA256': sourceDigest.digest().encodeHex().toString())
-    from('../LICENSE') { into 'META-INF/licenses/chicory' }
+    from('../LICENSE') {
+        into 'META-INF/licenses/chicory'
+        filteringCharset = 'UTF-8'
+        filter(org.apache.tools.ant.filters.FixCrLfFilter,
+                eol: org.apache.tools.ant.filters.FixCrLfFilter.CrLf.newInstance('lf'))
+    }
     def sourceCommit = providers.exec {
         workingDir projectDir
         commandLine 'git', 'rev-parse', 'HEAD'
