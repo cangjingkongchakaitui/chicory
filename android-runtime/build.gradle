@@ -28,14 +28,18 @@ tasks.named('jar', Jar) {
     preserveFileTimestamps = false
     reproducibleFileOrder = true
     def sourceDigest = java.security.MessageDigest.getInstance('SHA-256')
-    sourceSets.main.allJava.files.sort { it.path }.each { source ->
+    sourceSets.main.allJava.files.sort { project.relativePath(it).replace('\\', '/') }.each { source ->
         sourceDigest.update(project.relativePath(source).replace('\\', '/').getBytes('UTF-8'))
         sourceDigest.update((byte) 0)
-        sourceDigest.update(source.bytes)
+        sourceDigest.update(source.getText('UTF-8').replace('\r\n', '\n').getBytes('UTF-8'))
     }
     manifest.attributes('Chicory-Source-SHA256': sourceDigest.digest().encodeHex().toString())
     from('../LICENSE') { into 'META-INF/licenses/chicory' }
-    manifest.attributes('Implementation-Version': version, 'Implementation-Vendor': 'FongMi', 'Chicory-Source': '181f6175ec08d3a08de1bbad8db09b8f20ef271c')
+    def sourceCommit = providers.exec {
+        workingDir projectDir
+        commandLine 'git', 'rev-parse', 'HEAD'
+    }.standardOutput.asText.get().trim()
+    manifest.attributes('Implementation-Version': version, 'Implementation-Vendor': 'FongMi', 'Chicory-Source': sourceCommit, 'Chicory-Upstream': '181f6175ec08d3a08de1bbad8db09b8f20ef271c')
 }
 
 tasks.register('verifyPortableRuntime', JavaExec) {

@@ -7,6 +7,7 @@ import com.dylibso.chicory.wasm.MalformedException;
 import com.dylibso.chicory.wasm.types.Instruction;
 import com.dylibso.chicory.wasm.types.ValType;
 import com.dylibso.chicory.wasm.types.Value;
+
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.List;
@@ -70,11 +71,18 @@ public final class ConstantEvaluators {
                         stack.push(new long[] {instruction.operand(0), instruction.operand(1)});
                         break;
                     }
+                case REF_FUNC:
+                    {
+                        stack.push(
+                                new long[] {
+                                    instance.referenceFunction((int) instruction.operand(0))
+                                });
+                        break;
+                    }
                 case F32_CONST:
                 case F64_CONST:
                 case I32_CONST:
                 case I64_CONST:
-                case REF_FUNC:
                     {
                         stack.push(new long[] {instruction.operand(0)});
                         break;

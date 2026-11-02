@@ -64,15 +64,27 @@ public class InterpreterMachine implements Machine {
 
     @Override
     public long[] call(int funcId, long[] args) throws ChicoryException {
+        instance.gcReferences().enter();
         int height = stack.size();
         int frames = callStack.size();
+        Throwable failure = null;
         try {
             return call(stack, instance, callStack, funcId, args, null, true);
+        } catch (RuntimeException | Error error) {
+            failure = error;
+            throw error;
         } finally {
-            while (callStack.size() > frames) {
-                callStack.pop();
+            try {
+                while (callStack.size() > frames) {
+                    callStack.pop();
+                }
+                stack.truncate(height);
+            } catch (RuntimeException | Error error) {
+                if (failure == null) throw error;
+                failure.addSuppressed(error);
+            } finally {
+                instance.gcReferences().leave();
             }
-            stack.truncate(height);
         }
     }
 
@@ -105,6 +117,7 @@ public class InterpreterMachine implements Machine {
                             func.localTypes(),
                             func.instructions());
             stackFrame.pushCtrl(OpCode.CALL, 0, sizeOf(type.returns()), stack.size());
+            stackFrame.invocationRoot(popResults);
             callStack.push(stackFrame);
 
             try {
@@ -119,6 +132,7 @@ public class InterpreterMachine implements Machine {
         } else {
             var stackFrame = new StackFrame(instance, funcId, args);
             stackFrame.pushCtrl(OpCode.CALL, 0, sizeOf(type.returns()), stack.size());
+            stackFrame.invocationRoot(popResults);
             callStack.push(stackFrame);
 
             var imprt = instance.imports().function(funcId);
@@ -161,7 +175,7 @@ public class InterpreterMachine implements Machine {
     }
 
     protected Instance instance() {
-        return instance;
+        return callStack.isEmpty() ? instance : callStack.peek().instance();
     }
 
     protected MStack stack() {
@@ -178,6 +192,7 @@ public class InterpreterMachine implements Machine {
             if (shouldReturn) {
                 return;
             }
+            instance = frame.instance();
             var instruction = frame.loadCurrentInstruction();
             //                LOGGER.log(
             //                        System.Logger.Level.DEBUG,
@@ -261,7 +276,7 @@ public class InterpreterMachine implements Machine {
                     {
                         int tagNumber = (int) operands.get(0);
                         var tag = instance.tag(tagNumber);
-                        var type = instance.type(tag.tagType().typeIdx());
+                        var type = tag.type();
 
                         var args = extractArgsForParams(stack, type.params());
                         var exception = new WasmException(instance, tagNumber, args);
@@ -562,7 +577,7 @@ public class InterpreterMachine implements Machine {
                     CALL(operands);
                     break;
                 case CALL_REF:
-                    CALL_REF();
+                    CALL_REF(operands);
                     break;
                 case I32_AND:
                     I32_AND(stack);
@@ -838,7 +853,7 @@ public class InterpreterMachine implements Machine {
                     TABLE_GROW(stack, instance, operands);
                     break;
                 case REF_FUNC:
-                    stack.push(operands.get(0));
+                    stack.push(instance.referenceFunction((int) operands.get(0)));
                     break;
                 case REF_NULL:
                     REF_NULL(stack);
@@ -1102,9 +1117,9 @@ public class InterpreterMachine implements Machine {
                     BR_ON_CAST_FAIL(stack, instance, frame, instruction, operands);
                     break;
                 case ANY_CONVERT_EXTERN:
+                    stack.push(instance.internalize(stack.pop()));
+                    break;
                 case EXTERN_CONVERT_ANY:
-                    // Identity operation at runtime: the value representation is the same
-                    // for externref and anyref. No wrapping needed.
                     break;
                 default:
                     {
@@ -1980,6 +1995,7 @@ public class InterpreterMachine implements Machine {
     }
 
     protected void CALL(Operands operands) {
+        var instance = instance();
         var funcId = (int) operands.get(0);
         var typeId = instance.functionType(funcId);
         var type = instance.type(typeId);
@@ -1989,17 +2005,26 @@ public class InterpreterMachine implements Machine {
         call(stack, instance, callStack, funcId, args, type, false);
     }
 
-    private void CALL_REF() {
+    private void CALL_REF(Operands operands) {
+        var instance = instance();
         int funcId = (int) stack.pop();
         if (funcId == REF_NULL_VALUE) {
             throw new TrapException("Trapped on call_ref on null function reference");
         }
-        var typeId = instance.functionType(funcId);
-        var type = instance.type(typeId);
-        // given a list of param types, let's pop those params off the stack
-        // and pass as args to the function call
+        var reference = instance.functionReference(funcId);
+        var owner = reference.instance();
+        funcId = reference.index();
+        int expected = (int) operands.get(0);
+        if (!crossModuleFunctionSubtype(owner, owner.functionType(funcId), instance, expected)) {
+            throw new ChicoryException("call_ref type mismatch");
+        }
+        var type = owner.type(owner.functionType(funcId));
         var args = extractArgsForParams(stack, type.params());
-        call(stack, instance, callStack, funcId, args, type, false);
+        if (owner == instance) {
+            call(stack, instance, callStack, funcId, args, type, false);
+        } else {
+            callExternal(owner, funcId, args);
+        }
     }
 
     private static void F64_NEG(MStack stack) {
@@ -2164,7 +2189,18 @@ public class InterpreterMachine implements Machine {
         var table = instance.table(idx);
         var i = (int) stack.pop();
         var ref = OpcodeImpl.TABLE_GET(instance, idx, i);
-        stack.push(OpcodeImpl.unboxFromTable(ref, instance, table.elementType()));
+        instance.gcReferences()
+                .capture(
+                        requireNonNullElse(table.instance(i), instance),
+                        table.elementType(),
+                        table.typeContext(),
+                        ref);
+        if (ref != REF_NULL_VALUE && table.holdsFunctions()) {
+            var owner = requireNonNullElse(table.instance(i), instance);
+            stack.push(instance.functionReferences().register(owner, ref));
+        } else {
+            stack.push(OpcodeImpl.unboxFromTable(ref, instance, table.elementType()));
+        }
     }
 
     private static void GLOBAL_SET(MStack stack, Instance instance, Operands operands) {
@@ -2183,7 +2219,14 @@ public class InterpreterMachine implements Machine {
     private static void GLOBAL_GET(MStack stack, Instance instance, Operands operands) {
         int idx = (int) operands.get(0);
 
-        stack.push(instance.global(idx).getValueLow());
+        var global = instance.global(idx);
+        instance.gcReferences()
+                .capture(
+                        requireNonNullElse(global.getInstance(), instance),
+                        global.getType(),
+                        global.typeContext(),
+                        global.getValueLow());
+        stack.push(global.getValueLow());
         if (instance.global(idx).getType().equals(ValType.V128)) {
             stack.push(instance.global(idx).getValueHigh());
         }
@@ -2640,7 +2683,14 @@ public class InterpreterMachine implements Machine {
     }
 
     private static void ATOMIC_FENCE(Instance instance) {
-        instance.memory(0).atomicFence();
+        for (int i = 0; i < instance.memoryCount(); i++) {
+            Memory memory = instance.memory(i);
+            if (memory.shared()) {
+                memory.atomicFence();
+                return;
+            }
+        }
+        OpcodeImpl.ATOMIC_FENCE();
     }
 
     private static StackFrame RETURN_CALL(
@@ -2649,66 +2699,7 @@ public class InterpreterMachine implements Machine {
             Deque<StackFrame> callStack,
             Operands operands,
             StackFrame currentStackFrame) {
-        var funcId = (int) operands.get(0);
-        var typeId = instance.functionType(funcId);
-        var type = instance.type(typeId);
-        var func = instance.function(funcId);
-        var args = extractArgsForParams(stack, type.params());
-
-        // optimizing when the tail call happens in the same function
-        if (currentStackFrame.funcId() == funcId) {
-            var ctrlFrame = currentStackFrame.popCtrlTillCall();
-            StackFrame.doControlTransfer(ctrlFrame, stack);
-            currentStackFrame.reset(args);
-            currentStackFrame.pushCtrl(ctrlFrame);
-            return currentStackFrame;
-        } else {
-            var fromCallStack = !callStack.isEmpty();
-            var ctrlFrame =
-                    (fromCallStack)
-                            ? callStack.pop().popCtrlTillCall()
-                            : currentStackFrame.popCtrlTillCall();
-            StackFrame.doControlTransfer(ctrlFrame, stack);
-
-            if (func != null) {
-                var newFrame =
-                        new StackFrame(
-                                instance,
-                                funcId,
-                                args,
-                                type.params(),
-                                func.localTypes(),
-                                func.instructions());
-                newFrame.pushCtrl(OpCode.CALL, 0, sizeOf(type.returns()), stack.size());
-                if (fromCallStack) {
-                    callStack.push(newFrame);
-                }
-                return newFrame;
-            } else {
-                var newFrame = new StackFrame(instance, funcId, args);
-                newFrame.pushCtrl(OpCode.CALL, 0, sizeOf(type.returns()), stack.size());
-                callStack.push(newFrame);
-
-                var imprt = instance.imports().function(funcId);
-
-                try {
-                    var results = imprt.handle().apply(instance, args);
-                    // a host function can return null or an array of ints
-                    // which we will push onto the stack
-                    if (results != null) {
-                        for (var result : results) {
-                            stack.push(result);
-                        }
-                    }
-                } catch (WasmException e) {
-                    THROW_REF(instance, instance.registerException(e), stack, newFrame, callStack);
-                }
-                if (fromCallStack) {
-                    callStack.push(newFrame);
-                }
-                return newFrame;
-            }
-        }
+        return tailCall(stack, instance, (int) operands.get(0), callStack, currentStackFrame);
     }
 
     private static StackFrame RETURN_CALL_INDIRECT(
@@ -2717,84 +2708,21 @@ public class InterpreterMachine implements Machine {
             Deque<StackFrame> callStack,
             Operands operands,
             StackFrame currentStackFrame) {
-        var tableIdx = (int) operands.get(1);
-        var table = instance.table(tableIdx);
-
-        var typeId = (int) operands.get(0);
-        int funcTableIdx = (int) stack.pop();
-
-        int funcId = table.requiredRef(funcTableIdx);
-        var refInstance = requireNonNullElse(table.instance(funcTableIdx), instance);
-        var type = refInstance.type(typeId);
-
-        // Verify type match using nominal type indices
-        var actualTypeIdx = refInstance.functionType(funcId);
-        verifyIndirectCallByTypeIdx(actualTypeIdx, typeId, refInstance.module().typeSection());
-
-        var refMachine = refInstance.getMachine().getClass();
-        if (!refInstance.equals(instance) && !refMachine.equals(instance.getMachine().getClass())) {
-            throw new ChicoryException(
-                    "Indirect tail-call to a different Machine implementation is not supported: "
-                            + refMachine.getName());
+        var table = instance.table((int) operands.get(1));
+        int position = (int) stack.pop();
+        int function = table.requiredRef(position);
+        var owner = requireNonNullElse(table.instance(position), instance);
+        var reference = owner.functionReference(function);
+        owner = reference.instance();
+        function = reference.index();
+        int expected = (int) operands.get(0);
+        int actual = owner.functionType(function);
+        if (owner == instance) {
+            verifyIndirectCallByTypeIdx(actual, expected, instance.module().typeSection());
+        } else if (!crossModuleFunctionSubtype(owner, actual, instance, expected)) {
+            throw new ChicoryException("indirect call type mismatch");
         }
-
-        var args = extractArgsForParams(stack, type.params());
-
-        // optimizing when the tail call happens in the same function
-        if (currentStackFrame.funcId() == funcId) {
-            var ctrlFrame = currentStackFrame.popCtrlTillCall();
-            StackFrame.doControlTransfer(ctrlFrame, stack);
-            currentStackFrame.reset(args);
-            currentStackFrame.pushCtrl(ctrlFrame);
-            return currentStackFrame;
-        } else {
-            var func = instance.function(funcId);
-            var fromCallStack = !callStack.isEmpty();
-
-            if (func != null) {
-                var ctrlFrame =
-                        (fromCallStack)
-                                ? callStack.pop().popCtrlTillCall()
-                                : currentStackFrame.popCtrlTillCall();
-                StackFrame.doControlTransfer(ctrlFrame, stack);
-                var newFrame =
-                        new StackFrame(
-                                instance,
-                                funcId,
-                                args,
-                                type.params(),
-                                func.localTypes(),
-                                func.instructions());
-                newFrame.pushCtrl(OpCode.CALL, 0, sizeOf(type.returns()), stack.size());
-                if (fromCallStack) {
-                    callStack.push(newFrame);
-                }
-                return newFrame;
-            } else {
-                var newFrame = new StackFrame(instance, funcId, args);
-                newFrame.pushCtrl(OpCode.CALL, 0, sizeOf(type.returns()), stack.size());
-                callStack.push(newFrame);
-
-                var imprt = instance.imports().function(funcId);
-
-                try {
-                    var results = imprt.handle().apply(instance, args);
-                    // a host function can return null or an array of ints
-                    // which we will push onto the stack
-                    if (results != null) {
-                        for (var result : results) {
-                            stack.push(result);
-                        }
-                    }
-                } catch (WasmException e) {
-                    THROW_REF(instance, instance.registerException(e), stack, newFrame, callStack);
-                }
-                if (fromCallStack) {
-                    callStack.push(newFrame);
-                }
-                return newFrame;
-            }
-        }
+        return tailCall(stack, owner, function, callStack, currentStackFrame);
     }
 
     private static StackFrame RETURN_CALL_REF(
@@ -2802,39 +2730,67 @@ public class InterpreterMachine implements Machine {
             Instance instance,
             Deque<StackFrame> callStack,
             StackFrame currentStackFrame) {
-        int funcId = (int) stack.pop();
-        if (funcId == REF_NULL_VALUE) {
+        int function = (int) stack.pop();
+        if (function == REF_NULL_VALUE) {
             throw new TrapException("Trapped on call_ref on null function reference");
         }
-        var typeId = instance.functionType(funcId);
-        var type = instance.type(typeId);
-        var func = instance.function(funcId);
-        // given a list of param types, let's pop those params off the stack
-        // and pass as args to the function call
-        var args = extractArgsForParams(stack, type.params());
+        return tailCall(stack, instance, function, callStack, currentStackFrame);
+    }
 
-        // optimizing when the tail call happens in the same function
-        if (currentStackFrame.funcId() == funcId) {
-            var ctrlFrame = currentStackFrame.popCtrlTillCall();
-            StackFrame.doControlTransfer(ctrlFrame, stack);
-            currentStackFrame.reset(args);
-            currentStackFrame.pushCtrl(ctrlFrame);
-            return currentStackFrame;
-        } else {
-            var ctrlFrame = callStack.pop();
-            StackFrame.doControlTransfer(ctrlFrame.popCtrlTillCall(), stack);
-            var newFrame =
+    private static StackFrame tailCall(
+            MStack stack,
+            Instance instance,
+            int function,
+            Deque<StackFrame> callStack,
+            StackFrame current) {
+        var reference = instance.functionReference(function);
+        instance = reference.instance();
+        function = reference.index();
+        var type = instance.type(instance.functionType(function));
+        var args = extractArgsForParams(stack, type.params());
+        var control = current.popCtrlTillCall();
+        StackFrame.doControlTransfer(control, stack);
+        if (current.instance() == instance && current.funcId() == function) {
+            current.reset(args);
+            current.pushCtrl(control);
+            return current;
+        }
+        callStack.pop();
+        var body = instance.function(function);
+        if (body != null) {
+            var frame =
                     new StackFrame(
                             instance,
-                            funcId,
+                            function,
                             args,
                             type.params(),
-                            func.localTypes(),
-                            func.instructions());
-            newFrame.pushCtrl(OpCode.CALL, 0, sizeOf(type.returns()), stack.size());
-            callStack.push(newFrame);
-            return newFrame;
+                            body.localTypes(),
+                            body.instructions());
+            frame.invocationRoot(current.invocationRoot());
+            frame.pushCtrl(OpCode.CALL, 0, sizeOf(type.returns()), stack.size());
+            callStack.push(frame);
+            return frame;
         }
+        var frame = new StackFrame(instance, function, args);
+        frame.invocationRoot(current.invocationRoot());
+        frame.pushCtrl(OpCode.CALL, 0, sizeOf(type.returns()), stack.size());
+        callStack.push(frame);
+        try {
+            var results = instance.getMachine().call(function, args);
+            if (results != null) {
+                for (var result : results) {
+                    stack.push(result);
+                }
+            }
+        } catch (WasmException error) {
+            return THROW_REF(instance, instance.registerException(error), stack, frame, callStack);
+        } finally {
+            if (callStack.peek() == frame) {
+                callStack.pop();
+            }
+        }
+        frame.popCtrlTillCall();
+        return frame;
     }
 
     private void CALL_INDIRECT(
@@ -2847,6 +2803,9 @@ public class InterpreterMachine implements Machine {
 
         int funcId = table.requiredRef(funcTableIdx);
         var refInstance = requireNonNullElse(table.instance(funcTableIdx), instance);
+        var reference = refInstance.functionReference(funcId);
+        refInstance = reference.instance();
+        funcId = reference.index();
         var type = instance.type(typeId);
 
         // Verify type match using nominal type indices
@@ -2864,12 +2823,24 @@ public class InterpreterMachine implements Machine {
             call(stack, instance, callStack, funcId, args, null, false);
         } else {
             checkInterruption();
-            var results = refInstance.getMachine().call(funcId, args);
+            callExternal(refInstance, funcId, args);
+        }
+    }
+
+    private void callExternal(Instance owner, int function, long[] arguments) {
+        try {
+            long[] results = owner.getMachine().call(function, arguments);
             if (results != null) {
-                for (var result : results) {
-                    stack.push(result);
-                }
+                for (long result : results) stack.push(result);
             }
+        } catch (WasmException exception) {
+            Instance caller = instance();
+            THROW_REF(
+                    caller,
+                    caller.registerException(exception),
+                    stack,
+                    callStack.peek(),
+                    callStack);
         }
     }
 
@@ -2916,6 +2887,7 @@ public class InterpreterMachine implements Machine {
         var exception = instance.exn(exceptionIdx);
         boolean found = false;
         while (!found) {
+            instance = frame.instance();
             while (frame.ctrlStackSize() > 0) {
                 var ctrlFrame = frame.popCtrl();
                 if (ctrlFrame.opCode != OpCode.TRY_TABLE) {
@@ -2929,47 +2901,23 @@ public class InterpreterMachine implements Machine {
                 for (int i = 0; i < catches.size() && !found; i++) {
                     var currentCatch = catches.get(i);
 
-                    // verify import compatibility
-                    var compatibleImport = false;
                     if ((currentCatch.opcode() == CatchOpCode.CATCH
-                            || currentCatch.opcode() == CatchOpCode.CATCH_REF)) {
-                        var currentCatchTag = instance.tag(currentCatch.tag());
-                        var exceptionTag = exception.instance().tag(exception.tagIdx());
-
-                        // if it's an import we verify the compatibility
-                        if (currentCatch.tag() < instance.imports().tagCount()
-                                && currentCatchTag.type().paramsMatch(exceptionTag.type())
-                                && currentCatchTag.type().returnsMatch(exceptionTag.type())) {
-                            compatibleImport = true;
-                        } else if (exceptionTag != currentCatchTag) {
-                            // if it's not an import the tag should be the same
-                            continue;
-                        }
+                                    || currentCatch.opcode() == CatchOpCode.CATCH_REF)
+                            && instance.tag(currentCatch.tag()) != exception.tag()) {
+                        continue;
                     }
-
+                    found = true;
                     switch (currentCatch.opcode()) {
                         case CATCH:
-                            if (currentCatch.tag() == exception.tagIdx() || compatibleImport) {
-                                found = true;
-                                for (var arg : exception.args()) {
-                                    stack.push(arg);
-                                }
-                            }
+                            for (long arg : exception.args()) stack.push(arg);
                             break;
                         case CATCH_REF:
-                            if (currentCatch.tag() == exception.tagIdx() || compatibleImport) {
-                                found = true;
-                                for (var arg : exception.args()) {
-                                    stack.push(arg);
-                                }
-                                stack.push(exceptionIdx);
-                            }
+                            for (long arg : exception.args()) stack.push(arg);
+                            stack.push(exceptionIdx);
                             break;
                         case CATCH_ALL:
-                            found = true;
                             break;
                         case CATCH_ALL_REF:
-                            found = true;
                             stack.push(exceptionIdx);
                             break;
                     }
@@ -2983,6 +2931,7 @@ public class InterpreterMachine implements Machine {
                 }
             }
             if (!found) {
+                if (frame.invocationRoot()) throw exception;
                 if (callStack.isEmpty()) {
                     throw exception;
                 }
@@ -3139,7 +3088,7 @@ public class InterpreterMachine implements Machine {
         }
     }
 
-    private static boolean crossModuleFunctionSubtype(
+    static boolean crossModuleFunctionSubtype(
             Instance actual, int actualType, Instance expected, int expectedType) {
         TypeSection actualTypes = actual.module().typeSection();
         TypeSection expectedTypes = expected.module().typeSection();
@@ -3206,6 +3155,7 @@ public class InterpreterMachine implements Machine {
     private static void STRUCT_NEW(MStack stack, Instance instance, Operands operands) {
         var typeIdx = (int) operands.get(0);
         var st = instance.module().typeSection().getSubType(typeIdx).compType().structType();
+        instance.checkGcAllocation(st.fieldTypes().length);
         var fields = new long[st.fieldTypes().length];
         // Pop fields in reverse order (last field on top)
         for (int i = fields.length - 1; i >= 0; i--) {
@@ -3218,6 +3168,7 @@ public class InterpreterMachine implements Machine {
     private static void STRUCT_NEW_DEFAULT(MStack stack, Instance instance, Operands operands) {
         var typeIdx = (int) operands.get(0);
         var st = instance.module().typeSection().getSubType(typeIdx).compType().structType();
+        instance.checkGcAllocation(st.fieldTypes().length);
         var fields = new long[st.fieldTypes().length];
         // Default values: 0 for numeric, REF_NULL_VALUE for references
         for (int i = 0; i < fields.length; i++) {
@@ -3274,6 +3225,7 @@ public class InterpreterMachine implements Machine {
         var typeIdx = (int) operands.get(0);
         var len = (int) stack.pop();
         var initVal = stack.pop();
+        instance.checkGcAllocation(len);
         var elems = new long[len];
         java.util.Arrays.fill(elems, initVal);
         var arr = new WasmArray(typeIdx, elems);
@@ -3284,6 +3236,7 @@ public class InterpreterMachine implements Machine {
         var typeIdx = (int) operands.get(0);
         var len = (int) stack.pop();
         var at = instance.module().typeSection().getSubType(typeIdx).compType().arrayType();
+        instance.checkGcAllocation(len);
         var elems = new long[len];
         if (at.fieldType().storageType().valType() != null
                 && at.fieldType().storageType().valType().isReference()) {
@@ -3296,12 +3249,19 @@ public class InterpreterMachine implements Machine {
     private static void ARRAY_NEW_FIXED(MStack stack, Instance instance, Operands operands) {
         var typeIdx = (int) operands.get(0);
         var len = (int) operands.get(1);
+        instance.checkGcAllocation(len);
         var elems = new long[len];
         for (int i = len - 1; i >= 0; i--) {
             elems[i] = stack.pop();
         }
         var arr = new WasmArray(typeIdx, elems);
         stack.push(instance.registerGcRef(arr));
+    }
+
+    private static void checkGcRange(int offset, long length, int size, String resource) {
+        if (offset < 0 || length < 0 || offset > size || length > size - offset) {
+            throw new TrapException("out of bounds " + resource + " access");
+        }
     }
 
     private static void ARRAY_NEW_DATA(MStack stack, Instance instance, Operands operands) {
@@ -3312,9 +3272,8 @@ public class InterpreterMachine implements Machine {
         var at = instance.module().typeSection().getSubType(typeIdx).compType().arrayType();
         var elemSize = at.fieldType().storageType().byteSize();
         var data = instance.dataSegmentData(dataIdx);
-        if ((long) offset + (long) len * elemSize > data.length) {
-            throw new TrapException("out of bounds memory access");
-        }
+        checkGcRange(offset, (long) len * elemSize, data.length, "memory");
+        instance.checkGcAllocation(len);
         var elems = new long[len];
         for (int i = 0; i < len; i++) {
             var byteOff = offset + i * elemSize;
@@ -3330,9 +3289,8 @@ public class InterpreterMachine implements Machine {
         var len = (int) stack.pop();
         var offset = (int) stack.pop();
         var element = instance.element(elemIdx);
-        if (element == null || offset + len > element.elementCount()) {
-            throw new TrapException("out of bounds table access");
-        }
+        checkGcRange(offset, len, element == null ? 0 : element.elementCount(), "table");
+        instance.checkGcAllocation(len);
         var elems = new long[len];
         for (int i = 0; i < len; i++) {
             var init = element.initializers().get(offset + i);
@@ -3404,9 +3362,7 @@ public class InterpreterMachine implements Machine {
             throw new TrapException("null array reference");
         }
         var arr = (WasmArray) instance.gcRef(ref);
-        if (offset + len > arr.length()) {
-            throw new TrapException("out of bounds array access");
-        }
+        checkGcRange(offset, len, arr.length(), "array");
         var at = instance.module().typeSection().getSubType(typeIdx).compType().arrayType();
         if (at.fieldType().storageType().packedType() != null) {
             val = val & at.fieldType().storageType().packedType().mask();
@@ -3428,9 +3384,8 @@ public class InterpreterMachine implements Machine {
         }
         var dst = (WasmArray) instance.gcRef(dstRef);
         var src = (WasmArray) instance.gcRef(srcRef);
-        if (dstOffset + len > dst.length() || srcOffset + len > src.length()) {
-            throw new TrapException("out of bounds array access");
-        }
+        checkGcRange(dstOffset, len, dst.length(), "array");
+        checkGcRange(srcOffset, len, src.length(), "array");
         // Handle overlapping copies
         if (dstOffset <= srcOffset) {
             for (int i = 0; i < len; i++) {
@@ -3457,12 +3412,8 @@ public class InterpreterMachine implements Machine {
         var at = instance.module().typeSection().getSubType(typeIdx).compType().arrayType();
         var elemSize = at.fieldType().storageType().byteSize();
         var data = instance.dataSegmentData(dataIdx);
-        if (dstOffset + len > arr.length()) {
-            throw new TrapException("out of bounds array access");
-        }
-        if ((long) srcOffset + (long) len * elemSize > data.length) {
-            throw new TrapException("out of bounds memory access");
-        }
+        checkGcRange(dstOffset, len, arr.length(), "array");
+        checkGcRange(srcOffset, (long) len * elemSize, data.length, "memory");
         for (int i = 0; i < len; i++) {
             var byteOff = srcOffset + i * elemSize;
             arr.set(dstOffset + i, readFromData(data, byteOff, elemSize));
@@ -3481,14 +3432,10 @@ public class InterpreterMachine implements Machine {
         }
         var arr = (WasmArray) instance.gcRef(ref);
         var element = instance.element(elemIdx);
-        if (dstOffset + len > arr.length()) {
-            throw new TrapException("out of bounds array access");
-        }
+        checkGcRange(dstOffset, len, arr.length(), "array");
         // Dropped segments have element count 0
         var elementCount = (element == null) ? 0 : element.elementCount();
-        if (srcOffset + len > elementCount) {
-            throw new TrapException("out of bounds table access");
-        }
+        checkGcRange(srcOffset, len, elementCount, "table");
         if (len == 0) {
             return;
         }

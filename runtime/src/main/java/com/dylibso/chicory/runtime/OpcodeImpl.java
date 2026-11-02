@@ -4,6 +4,7 @@ import static com.dylibso.chicory.runtime.BitOps.FALSE;
 import static com.dylibso.chicory.runtime.BitOps.TRUE;
 import static com.dylibso.chicory.runtime.ConstantEvaluators.computeConstantValue;
 
+import com.dylibso.chicory.runtime.internal.GcRefStore;
 import com.dylibso.chicory.wasm.types.OpCode;
 import com.dylibso.chicory.wasm.types.PassiveElement;
 import com.dylibso.chicory.wasm.types.ValType;
@@ -901,7 +902,7 @@ public final class OpcodeImpl {
      */
     public static long unboxFromTable(int tableValue, Instance instance, ValType elementType) {
         if (tableValue != Value.REF_NULL_VALUE
-                && tableValue >= 0
+                && GcRefStore.isGcRefId(tableValue)
                 && !elementType.equals(ValType.FuncRef)
                 && !elementType.equals(ValType.ExternRef)) {
             var gcRef = instance.gcRef(tableValue);

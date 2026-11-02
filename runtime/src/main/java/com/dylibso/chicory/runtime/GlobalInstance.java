@@ -1,6 +1,8 @@
 package com.dylibso.chicory.runtime;
 
+import com.dylibso.chicory.runtime.internal.GcRefStore;
 import com.dylibso.chicory.wasm.types.MutabilityType;
+import com.dylibso.chicory.wasm.types.TypeSection;
 import com.dylibso.chicory.wasm.types.ValType;
 import com.dylibso.chicory.wasm.types.Value;
 import com.dylibso.chicory.wasm.types.ValueType;
@@ -10,6 +12,9 @@ public class GlobalInstance {
     private long valueHigh;
     private final ValType valType;
     private Instance instance;
+    private GcRefStore referenceHeap;
+    private Object referenceRoot;
+    private TypeSection typeContext;
     private final MutabilityType mutabilityType;
 
     public GlobalInstance(Value value) {
@@ -63,14 +68,17 @@ public class GlobalInstance {
         // globals can not be type polimorphic
         assert (value.type() == valType);
         this.valueLow = value.raw();
+        updateRoot();
     }
 
     public void setValue(long value) {
         this.valueLow = value;
+        updateRoot();
     }
 
     public void setValueLow(long value) {
         this.valueLow = value;
+        updateRoot();
     }
 
     public void setValueHigh(long value) {
@@ -81,8 +89,29 @@ public class GlobalInstance {
         return instance;
     }
 
+    public TypeSection typeContext() {
+        return typeContext;
+    }
+
+    public void typeContext(TypeSection types) {
+        typeContext = types;
+        updateRoot();
+    }
+
+    public void bindReferences(GcRefStore heap) {
+        referenceHeap = heap;
+        updateRoot();
+    }
+
+    private void updateRoot() {
+        if (referenceHeap != null && (valType.typeIdx() < 0 || typeContext != null))
+            referenceRoot = referenceHeap.root(instance, valType, typeContext, valueLow);
+    }
+
     public void setInstance(Instance instance) {
         this.instance = instance;
+        this.typeContext = instance == null ? null : instance.module().typeSection();
+        if (instance != null) bindReferences(instance.gcReferences());
     }
 
     public MutabilityType getMutabilityType() {

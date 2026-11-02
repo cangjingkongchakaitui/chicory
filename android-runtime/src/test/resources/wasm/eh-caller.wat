@@ -1,0 +1,11 @@
+(module
+(type $f (func (param i32) (result i32)))
+(import "host" "tag" (tag $e (param i32)))
+(import "host" "fail" (func $fail (type $f)))
+(import "host" "table" (table 1 funcref))
+(func (export "direct") (result i32)
+ (block $caught (result i32) (try_table (catch $e $caught) i32.const 42 call $fail return) unreachable))
+(func (export "indirect") (result i32)
+ (block $caught (result i32) (try_table (catch $e $caught) i32.const 42 i32.const 0 call_indirect (type $f) return) unreachable))
+(func (export "byref") (param (ref $f)) (result i32)
+ (block $caught (result i32) (try_table (catch $e $caught) i32.const 42 local.get 0 call_ref $f return) unreachable)))

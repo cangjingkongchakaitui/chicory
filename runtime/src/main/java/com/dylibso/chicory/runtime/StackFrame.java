@@ -6,6 +6,7 @@ import com.dylibso.chicory.wasm.types.AnnotatedInstruction;
 import com.dylibso.chicory.wasm.types.OpCode;
 import com.dylibso.chicory.wasm.types.ValType;
 import com.dylibso.chicory.wasm.types.Value;
+
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -30,6 +31,15 @@ public class StackFrame {
     private final ValType[] localTypes;
     private final int[] localIdx;
     private final Instance instance;
+    private boolean invocationRoot;
+
+    boolean invocationRoot() {
+        return invocationRoot;
+    }
+
+    void invocationRoot(boolean value) {
+        invocationRoot = value;
+    }
 
     private final List<CtrlFrame> ctrlStack = new ArrayList<>();
 
@@ -92,10 +102,16 @@ public class StackFrame {
     }
 
     void reset(long[] args) {
-        for (int i = 0; i < locals.length; i++) {
-            setLocal(i, args[i]);
+        Arrays.fill(locals, 0);
+        for (int i = 0; i < localTypes.length; i++) {
+            setLocal(i, Value.zero(localTypes[i]));
         }
+        System.arraycopy(args, 0, locals, 0, args.length);
         pc = 0;
+    }
+
+    Instance instance() {
+        return instance;
     }
 
     int funcId() {

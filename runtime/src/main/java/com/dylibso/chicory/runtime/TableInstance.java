@@ -2,19 +2,24 @@ package com.dylibso.chicory.runtime;
 
 import static com.dylibso.chicory.wasm.types.Value.REF_NULL_VALUE;
 
+import com.dylibso.chicory.runtime.internal.GcRefStore;
 import com.dylibso.chicory.wasm.ChicoryException;
 import com.dylibso.chicory.wasm.UninstantiableException;
 import com.dylibso.chicory.wasm.types.Table;
 import com.dylibso.chicory.wasm.types.TableLimits;
+import com.dylibso.chicory.wasm.types.TypeSection;
 import com.dylibso.chicory.wasm.types.ValType;
 
 import java.util.Arrays;
 
 public class TableInstance {
+    private TypeSection typeSection;
 
     private final Table table;
     private Instance[] instances;
     private int[] refs;
+    private Object[] referenceRoots;
+    private GcRefStore referenceHeap;
 
     public TableInstance(Table table, int initialValue) {
         this(table, initialValue, null);
@@ -40,6 +45,37 @@ public class TableInstance {
         Arrays.fill(instances, instance);
         refs = new int[(int) table.limits().min()];
         Arrays.fill(refs, initialValue);
+        referenceRoots = new Object[refs.length];
+    }
+
+    public TypeSection typeContext() {
+        return typeSection;
+    }
+
+    void typeContext(TypeSection types) {
+        this.typeSection = types;
+        updateRoots();
+    }
+
+    public void bindReferences(GcRefStore heap) {
+        referenceHeap = heap;
+        updateRoots();
+    }
+
+    private void updateRoots() {
+        if (referenceHeap == null || elementType().typeIdx() >= 0 && typeSection == null) return;
+        for (int i = 0; i < refs.length; i++)
+            referenceRoots[i] =
+                    referenceHeap.root(instances[i], elementType(), typeSection, refs[i]);
+    }
+
+    public boolean holdsFunctions() {
+        ValType type = elementType();
+        if (!type.isReference()) return false;
+        int heap = type.typeIdx();
+        return heap == ValType.TypeIdxCode.FUNC.code()
+                || heap == ValType.TypeIdxCode.NOFUNC.code()
+                || heap >= 0 && typeSection != null && typeSection.getType(heap) != null;
     }
 
     public int size() {
@@ -62,7 +98,7 @@ public class TableInstance {
         }
         if (value == REF_NULL_VALUE || elementType().equals(ValType.ExternRef)) {
             instance = null;
-        } else if (elementType().equals(ValType.FuncRef) && instance != null) {
+        } else if (holdsFunctions() && instance != null) {
             FunctionReference reference = instance.functionReference(value);
             value = reference.index();
             instance = reference.instance();
@@ -73,6 +109,8 @@ public class TableInstance {
         Arrays.fill(newInstances, oldSize, targetSize, instance);
         refs = newRefs;
         instances = newInstances;
+        referenceRoots = Arrays.copyOf(referenceRoots, targetSize);
+        updateRoots();
         table.limits().grow(size);
         return oldSize;
     }
@@ -98,13 +136,15 @@ public class TableInstance {
         }
         if (value == REF_NULL_VALUE || elementType().equals(ValType.ExternRef)) {
             instance = null;
-        } else if (elementType().equals(ValType.FuncRef) && instance != null) {
+        } else if (holdsFunctions() && instance != null) {
             FunctionReference reference = instance.functionReference(value);
             value = reference.index();
             instance = reference.instance();
         }
         this.refs[index] = value;
         this.instances[index] = instance;
+        if (referenceHeap != null && (elementType().typeIdx() < 0 || typeSection != null))
+            referenceRoots[index] = referenceHeap.root(instance, elementType(), typeSection, value);
     }
 
     public Instance instance(int index) {
@@ -115,6 +155,7 @@ public class TableInstance {
         for (int i = 0; i < refs.length; i++) {
             this.refs[i] = REF_NULL_VALUE;
             this.instances[i] = null;
+            this.referenceRoots[i] = null;
         }
     }
 }

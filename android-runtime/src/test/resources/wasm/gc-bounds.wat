@@ -1,0 +1,5 @@
+(module (type $a (array (mut i32))) (data $d "\01\00\00\00")
+(func (export "fill") (result i32) i32.const 1 array.new_default $a i32.const 0 i32.const 42 i32.const -1 array.fill $a i32.const 42)
+(func (export "copy") (result i32) (local $a (ref null $a)) i32.const 1 array.new_default $a local.tee $a i32.const 0 local.get $a i32.const 0 i32.const -1 array.copy $a $a i32.const 42)
+(func (export "init") (result i32) i32.const 1 array.new_default $a i32.const 0 i32.const 0 i32.const -1 array.init_data $a $d i32.const 42)
+(func (export "new") (result i32) i32.const -1 i32.const 0 array.new_data $a $d drop i32.const 42))

@@ -12,7 +12,6 @@ import static java.util.Objects.requireNonNullElse;
 import static java.util.Objects.requireNonNullElseGet;
 
 import com.dylibso.chicory.runtime.internal.GcRefStore;
-import com.dylibso.chicory.wasm.ChicoryException;
 import com.dylibso.chicory.wasm.InvalidException;
 import com.dylibso.chicory.wasm.UninstantiableException;
 import com.dylibso.chicory.wasm.UnlinkableException;
@@ -74,8 +73,9 @@ public class Instance {
     private final ExecutionListener listener;
     private final Exports fluentExports;
 
-    private final Map<Integer, WasmException> exnRefs;
     private final GcRefStore gcRefs;
+    private final java.util.function.LongUnaryOperator internalize;
+    private final FunctionReferenceStore functionReferences;
 
     Instance(
             WasmModule module,
@@ -95,8 +95,12 @@ public class Instance {
             GlobalFactory globalFactory,
             boolean initialize,
             boolean start,
-            ExecutionListener listener) {
+            ExecutionListener listener,
+            FunctionReferenceStore functionReferences,
+            GcRefStore gcReferences,
+            java.util.function.LongUnaryOperator internalize) {
         this.module = module;
+        this.functionReferences = functionReferences;
         this.globalInitializers = globalInitializers.clone();
         this.globals = new GlobalInstance[globalInitializers.length];
         this.memories = memories;
@@ -112,14 +116,16 @@ public class Instance {
         for (int i = 0; i < this.tags.length; i++) {
             this.tags[i] = new TagInstance(tags[i]);
             this.tags[i].setType(types[tags[i].typeIdx()]);
+            this.tags[i].typeContext(module.typeSection());
         }
         this.exports = exports;
         this.listener = listener;
         this.globalFactory = globalFactory;
         this.fluentExports = new Exports(this);
 
-        this.exnRefs = new HashMap<>();
-        this.gcRefs = new GcRefStore(this);
+        this.gcRefs = gcReferences;
+        this.internalize = internalize;
+        gcRefs.attach(this);
 
         for (int i = 0; i < tables.length; i++) {
             long rawValue = computeConstantValue(this, tables[i].initialize())[0];
@@ -129,8 +135,9 @@ public class Instance {
             } else {
                 this.tables[i] = new TableInstance(tables[i], initValue);
             }
-            if (initValue != Value.REF_NULL_VALUE
-                    && tables[i].elementType().equals(ValType.FuncRef)) {
+            this.tables[i].typeContext(module.typeSection());
+            this.tables[i].bindReferences(gcRefs);
+            if (initValue != Value.REF_NULL_VALUE && this.tables[i].holdsFunctions()) {
                 Instance owner = computeConstantInstance(this, tables[i].initialize());
                 for (int slot = 0; slot < this.tables[i].size(); slot++) {
                     this.tables[i].setRef(slot, initValue, owner);
@@ -164,6 +171,8 @@ public class Instance {
                                 g.valueType(),
                                 g.mutabilityType());
             }
+            globals[i].typeContext(module.typeSection());
+            globals[i].bindReferences(gcRefs);
             if (g.valueType().isReference() && !g.valueType().equals(ValType.ExternRef)) {
                 globals[i].setInstance(this);
             }
@@ -274,10 +283,22 @@ public class Instance {
         public ExportFunction function(String name) {
             var export = getExport(FUNCTION, name);
             return args -> {
+                long[] results = null;
                 try {
-                    return instance.machine.call(export.index(), args);
+                    results = instance.machine.call(export.index(), args);
+                    return results;
                 } finally {
-                    instance.gcSafePoint();
+                    var roots = new java.util.ArrayList<Long>();
+                    if (results != null) {
+                        int offset = 0;
+                        for (ValType type :
+                                instance.type(instance.functionType(export.index())).returns()) {
+                            if (GcRefStore.isGcType(type, instance.module().typeSection()))
+                                roots.add(results[offset]);
+                            offset += type.equals(ValType.V128) ? 2 : 1;
+                        }
+                    }
+                    instance.gcRefs.safePoint(roots.stream().mapToLong(Long::longValue).toArray());
                 }
             };
         }
@@ -337,6 +358,10 @@ public class Instance {
         return null;
     }
 
+    public int memoryCount() {
+        return memories.length + imports.memoryCount();
+    }
+
     public Memory memory(int index) {
         int totalMemories = memories.length + imports.memoryCount();
         if (index < 0 || index >= totalMemories) {
@@ -348,7 +373,22 @@ public class Instance {
         return memories[index - imports.memoryCount()];
     }
 
+    public FunctionReferenceStore functionReferences() {
+        return functionReferences;
+    }
+
+    public boolean acceptsFunctionReference(long value, ValType type) {
+        return functionReferences.accepts(value, type, module.typeSection());
+    }
+
+    public int referenceFunction(int index) {
+        return functionReferences.register(this, index);
+    }
+
     public FunctionReference functionReference(int index) {
+        if (index < -1) {
+            return functionReferences.get(index);
+        }
         Instance owner = this;
         for (; ; ) {
             if (index < 0 || index >= owner.functionCount()) {
@@ -444,12 +484,13 @@ public class Instance {
     }
 
     public int registerException(WasmException ex) {
-        exnRefs.put(ex.tagIdx(), ex);
-        return ex.tagIdx();
+        return ex.address(gcRefs);
     }
 
     public WasmException exn(int idx) {
-        return exnRefs.get(idx);
+        Object value = gcRefs.get(idx);
+        if (!(value instanceof WasmException)) throw new TrapException("null exception reference");
+        return (WasmException) value;
     }
 
     public long[] array(int idx) {
@@ -460,8 +501,27 @@ public class Instance {
         return null;
     }
 
+    public long internalize(long external) {
+        long value = internalize.applyAsLong(external);
+        if (GcRefStore.isGcRefId(value)) {
+            WasmGcRef reference = gcRefs.get((int) value);
+            if (reference instanceof WasmI31Ref) {
+                return Value.encodeI31(((WasmI31Ref) reference).value());
+            }
+        }
+        return value;
+    }
+
+    public GcRefStore gcReferences() {
+        return gcRefs;
+    }
+
+    public void checkGcAllocation(int length) {
+        gcRefs.checkAllocation(length);
+    }
+
     public int registerGcRef(WasmGcRef ref) {
-        return gcRefs.put(ref);
+        return gcRefs.put(this, ref);
     }
 
     public WasmGcRef gcRef(int idx) {
@@ -487,8 +547,7 @@ public class Instance {
         }
         // Dispatch based on source hierarchy
         if (sourceHeapType == ValType.TypeIdxCode.FUNC.code()) {
-            var funcTypeIdx = functionType((int) ref);
-            return heapTypeSubOf(funcTypeIdx, targetHeapType);
+            return functionReferences.matches(ref, module.typeSection(), targetHeapType);
         }
         // ANY hierarchy: i31, struct, array, or internalized externref
         if (Value.isI31(ref)) {
@@ -496,7 +555,7 @@ public class Instance {
         }
         var gc = gcRef((int) ref);
         if (gc != null) {
-            return heapTypeSubOf(gc.typeIdx(), targetHeapType);
+            return gcRefs.matches((int) ref, module.typeSection(), targetHeapType);
         }
         // Internalized externref (via any.convert_extern)
         return targetHeapType == ValType.TypeIdxCode.ANY.code();
@@ -541,6 +600,9 @@ public class Instance {
         private ImportValues importValues;
         private List<ImportValue> indexedImports;
         private Function<Instance, Machine> machineFactory;
+        private FunctionReferenceStore functionReferences = new FunctionReferenceStore();
+        private GcRefStore gcReferences = new GcRefStore();
+        private java.util.function.LongUnaryOperator internalize = value -> value;
 
         private Builder(WasmModule module) {
             this.module = Objects.requireNonNull(module);
@@ -592,6 +654,21 @@ public class Instance {
         public Builder withImportValues(ImportValues importValues) {
             this.indexedImports = null;
             this.importValues = importValues;
+            return this;
+        }
+
+        public Builder withReferenceInternalizer(java.util.function.LongUnaryOperator internalize) {
+            this.internalize = Objects.requireNonNull(internalize);
+            return this;
+        }
+
+        public Builder withGcRefStore(GcRefStore store) {
+            this.gcReferences = Objects.requireNonNull(store);
+            return this;
+        }
+
+        public Builder withFunctionReferenceStore(FunctionReferenceStore store) {
+            this.functionReferences = Objects.requireNonNull(store);
             return this;
         }
 
@@ -683,6 +760,28 @@ public class Instance {
             return false;
         }
 
+        private static boolean crossModuleValueType(
+                ValType actual,
+                TypeSection source,
+                ValType expected,
+                TypeSection target,
+                boolean exact) {
+            if (!actual.isReference() || !expected.isReference()) return actual.equals(expected);
+            if (exact
+                    ? actual.isNullable() != expected.isNullable()
+                    : actual.isNullable() && !expected.isNullable()) return false;
+            int a = actual.typeIdx(), b = expected.typeIdx();
+            if (a >= 0 && b >= 0) {
+                return source != null
+                        && target != null
+                        && (exact
+                                ? TypeSection.crossModuleCanonicallyEquivalent(source, a, target, b)
+                                : crossModuleTypeSubtype(source, a, target, b));
+            }
+            if (exact) return a == b;
+            return ValType.heapTypeSubtype(a, b, a >= 0 ? source : target);
+        }
+
         private boolean checkHostGlobalType(GlobalImport i, ImportGlobal g) {
             try {
                 validateHostGlobalType(i, g);
@@ -693,19 +792,13 @@ public class Instance {
         }
 
         private void validateHostGlobalType(GlobalImport i, ImportGlobal g) {
-            boolean typesMatch;
-
-            if (i.mutabilityType() == MutabilityType.Var) {
-                // for mutable globals, types must match exactly
-                typesMatch = i.type().equals(g.instance().getType());
-            } else if (i.mutabilityType() == MutabilityType.Const) {
-                // for const, subtyping is allowed
-                typesMatch = ValType.matches(g.instance().getType(), i.type());
-            } else {
-                throw new ChicoryException(
-                        "internal error: mutability type is not var or const: "
-                                + i.mutabilityType());
-            }
+            boolean typesMatch =
+                    crossModuleValueType(
+                            g.instance().getType(),
+                            g.instance().typeContext(),
+                            i.type(),
+                            module.typeSection(),
+                            i.mutabilityType() == MutabilityType.Var);
 
             if (!typesMatch || i.mutabilityType() != g.instance().getMutabilityType()) {
                 throw new UnlinkableException("incompatible import type");
@@ -732,7 +825,8 @@ public class Instance {
             for (int j = 0; j < expectedType.params().size(); j++) {
                 var expected = expectedType.params().get(j);
                 var got = gotType.params().get(j);
-                if (!expected.equals(got)) {
+                if (!crossModuleValueType(
+                        got, t.tag().typeContext(), expected, module.typeSection(), true)) {
                     throw new UnlinkableException(
                             "incompatible import type for tag " + t.module() + "." + t.name());
                 }
@@ -740,7 +834,8 @@ public class Instance {
             for (int j = 0; j < expectedType.returns().size(); j++) {
                 var expected = expectedType.returns().get(j);
                 var got = gotType.returns().get(j);
-                if (!expected.equals(got)) {
+                if (!crossModuleValueType(
+                        got, t.tag().typeContext(), expected, module.typeSection(), true)) {
                     throw new UnlinkableException(
                             "incompatible import type for tag " + t.module() + "." + t.name());
                 }
@@ -761,7 +856,12 @@ public class Instance {
             var maxExpected = t.table().limits().max();
             var minCurrent = i.limits().min();
             var maxCurrent = i.limits().max();
-            if (!i.entryType().equals(t.table().elementType())) {
+            if (!crossModuleValueType(
+                    t.table().elementType(),
+                    t.table().typeContext(),
+                    i.entryType(),
+                    module.typeSection(),
+                    true)) {
                 throw new UnlinkableException("incompatible import type");
             } else if (minExpected < minCurrent
                     || maxExpected > maxCurrent
@@ -1164,7 +1264,10 @@ public class Instance {
                     globalFactory,
                     initialize,
                     start,
-                    listener);
+                    listener,
+                    functionReferences,
+                    gcReferences,
+                    internalize);
         }
     }
 }
