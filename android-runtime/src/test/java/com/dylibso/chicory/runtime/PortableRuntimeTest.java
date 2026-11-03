@@ -9,7 +9,7 @@ import com.dylibso.chicory.wasm.types.ValType;
 import java.util.List;
 
 public final class PortableRuntimeTest {
-    private static WasmModule fixture(String name) throws Exception {
+    static WasmModule fixture(String name) throws Exception {
         try (var stream =
                 PortableRuntimeTest.class.getResourceAsStream("/wasm/" + name + ".wasm")) {
             if (stream == null) throw new AssertionError("Missing fixture " + name);
@@ -18,6 +18,9 @@ public final class PortableRuntimeTest {
     }
 
     public static void main(String[] args) throws Exception {
+        ReturnedReferenceTest.verify();
+        ElementFunctionDeclarationTest.verify();
+        ConditionalBranchInterruptionTest.verify();
         var tail = Instance.builder(fixture("tail")).build();
         check(tail.export("run").apply(100000)[0] == 42, "tail locals reset");
         var memory = Instance.builder(fixture("memory")).build();
@@ -105,7 +108,7 @@ public final class PortableRuntimeTest {
                         + " exception boundaries");
     }
 
-    private static void check(boolean value, String message) {
+    static void check(boolean value, String message) {
         if (!value) throw new AssertionError(message);
     }
 }

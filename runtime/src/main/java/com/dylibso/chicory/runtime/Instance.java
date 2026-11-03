@@ -293,7 +293,10 @@ public class Instance {
                         int offset = 0;
                         for (ValType type :
                                 instance.type(instance.functionType(export.index())).returns()) {
-                            if (GcRefStore.isGcType(type, instance.module().typeSection()))
+                            if (GcRefStore.isGcRefId(results[offset])
+                                    && (GcRefStore.isGcType(type, instance.module().typeSection())
+                                            || type.typeIdx() == ValType.ExternRef.typeIdx()
+                                            || type.typeIdx() == ValType.ExnRef.typeIdx()))
                                 roots.add(results[offset]);
                             offset += type.equals(ValType.V128) ? 2 : 1;
                         }
